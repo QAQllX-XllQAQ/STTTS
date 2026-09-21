@@ -82,21 +82,15 @@ echo '  the "▶ GPT-SoVITS" button.'
 echo "============================================"
 
 echo ""
-echo "--- Installing torchaudio (Silero VAD dependency) ---"
-if [ -f "venv/bin/pip" ]; then
-    venv/bin/pip install torchaudio --quiet 2>&1 | tail -1
-else
-    pip install torchaudio --quiet 2>&1 | tail -1
+echo "--- Installing STTTS dependencies into venv (torch, torchaudio, pynput, ...) ---"
+if [ ! -d "venv" ]; then
+    python3 -m venv venv
 fi
+venv/bin/pip install --upgrade pip --quiet
+venv/bin/pip install -r requirements.txt
 echo ""
 echo "--- Pre-downloading Whisper STT model (tiny) ---"
-PYTHON="python3"
-if [ -f "venv/bin/python3" ]; then
-    PYTHON="venv/bin/python3"
-fi
-# Ensure faster-whisper available
-$PYTHON -c "import faster_whisper" 2>/dev/null || $PYTHON -m pip install faster-whisper --quiet
-$PYTHON -c "
+venv/bin/python -c "
 from faster_whisper import download_model
 import os
 model_dir = os.path.expanduser('~/.cache/faster-whisper/tiny')
@@ -107,4 +101,8 @@ if not os.path.exists(model_dir):
 else:
     print('Whisper model already cached')
 " 2>&1 || echo "Whisper model download skipped"
+echo ""
+echo "--- Push-to-Talk / global hotkeys need macOS Accessibility permission ---"
+echo "  System Settings -> Privacy & Security -> Accessibility:"
+echo "  enable your terminal app (Terminal / iTerm / ghostty), then restart STTTS."
 echo ""
