@@ -1,11 +1,12 @@
 # Python
 __pycache__/
+.pytest_cache/
 *.pyc
 *.pyo
 *.log
 *.wav
 
-# STTTS runtime
+# STTTS runtime & voice packs
 GPT-SoVITS/
 GPT-SoVITS_Mortis_Mutsumi_0104等3个文件/
 

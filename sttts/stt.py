@@ -1,708 +1,863 @@
-"""STT engines: Whisper, Google Cloud STT, Xiaomi MiMo ASR, Push-to-Talk."""
+"""STT engines and unified low-latency pipeline (Silero VAD v6 + PTT + Whisper/MiMo/Google)."""
+
+from __future__ import annotations
 
 import base64
 import collections
-import ctypes
-import ctypes.wintypes
+import gc
 import json
+import queue
 import threading
+import time
+from typing import Callable
 
 import numpy as np
-import pyaudio
 import requests
-import webrtcvad
+from requests.adapters import HTTPAdapter
 
-from .audio import pcm_to_wav
+from .audio import (
+    CAPTURE_FRAME_SAMPLES,
+    TARGET_CAPTURE_SR,
+    AudioCapture,
+    float32_to_pcm16,
+    pcm_to_wav,
+    resolve_device_index,
+)
+from .config import AppConfig
+from .hotkeys import get_binding_seq, is_binding_active, is_vk_held, resolve_vk
+from .vad import FRAME_MS, SileroStreamingVAD, VADConfig, VADSegmenter
 
-
-# ── Whisper (RealtimeSTT) ────────────────────────────────
-
-def stt_whisper(dev_idx, stop_event, on_text, log_fn, model='small'):
-    """Continuous STT using RealtimeSTT (Whisper-based)."""
-    from RealtimeSTT import AudioToTextRecorder
-
-    log_fn(f"Loading Whisper STT (model={model})...")
-    rec = AudioToTextRecorder(
-        model=model, realtime_model_type=model,
-        input_device_index=dev_idx,
-        spinner=False,
-        on_realtime_transcription_stabilized=lambda t: log_fn(f"⇒ {t}") if t else None,
-        silero_sensitivity=0.5,
-        webrtc_sensitivity=2,
-        post_speech_silence_duration=0.4,
-        pre_recording_buffer_duration=0.5,
-        min_length_of_recording=0.3,
-        min_gap_between_recordings=0.05,
-        realtime_processing_pause=0.05,
-    )
-    log_fn("Whisper STT ready (real-time mode)")
-    try:
-        while not stop_event.is_set():
-            text = rec.text()
-            if text and not stop_event.is_set():
-                on_text(text)
-    finally:
-        try:
-            rec.shutdown()
-        except Exception:
-            pass
-
-
-# ── Google Cloud STT (local VAD) ─────────────────────────
-
-def stt_google_vad(dev_idx, api_key, stop_event, on_text, log_fn, model='default'):
-    """Local VAD + Google Cloud REST API."""
-    RATE, CHUNK, VAD_MODE = 16000, 480, 1
-
-    p = pyaudio.PyAudio()
-    try:
-        stream = p.open(
-            format=pyaudio.paInt16, channels=1, rate=RATE,
-            input=True, input_device_index=dev_idx,
-            frames_per_buffer=CHUNK,
-        )
-    except Exception as e:
-        log_fn(f"Failed to open audio stream: {e}")
-        p.terminate()
-        return
-
-    vad = webrtcvad.Vad(VAD_MODE)
-    log_fn(f"Google STT ready (local VAD, model={model})")
-
-    PRE_BUFFER_FRAMES = int(RATE / CHUNK * 0.5)
-    ring_buffer = collections.deque(maxlen=PRE_BUFFER_FRAMES)
-    url = f'https://speech.googleapis.com/v1/speech:recognize?key={api_key}'
-
-    try:
-        while not stop_event.is_set():
-            frames, triggered, silence = [], False, 0
-            MAX_SILENCE = int(RATE / CHUNK * 0.5)
-
-            while not stop_event.is_set():
-                try:
-                    data = stream.read(CHUNK, exception_on_overflow=False)
-                except Exception:
-                    continue
-                ring_buffer.append(data)
-                if vad.is_speech(data, RATE):
-                    if not triggered:
-                        triggered = True
-                        frames.extend(ring_buffer)
-                    frames.append(data)
-                    silence = 0
-                elif triggered:
-                    frames.append(data)
-                    silence += 1
-                    if silence > MAX_SILENCE:
-                        break
-
-            if not frames or stop_event.is_set():
-                continue
-
-            config = {
-                'encoding': 'LINEAR16', 'sampleRateHertz': RATE,
-                'languageCode': 'zh-CN', 'useEnhanced': True,
-            }
-            if model and model != 'default':
-                config['model'] = model
-            body = {
-                'config': config,
-                'audio': {'content': _b64encode(b''.join(frames))},
-            }
-
-            try:
-                resp = requests.post(url, json=body, timeout=15)
-                if (resp.status_code == 400
-                        and 'not supported for language' in resp.text
-                        and model != 'default'):
-                    log_fn(f"Model '{model}' unsupported for zh-CN, retrying with default")
-                    config.pop('model', None)
-                    resp = requests.post(url, json={**body, 'config': config}, timeout=15)
-
-                if resp.status_code == 200:
-                    results = resp.json().get('results')
-                    if results:
-                        text = results[0]['alternatives'][0]['transcript']
-                        if text and not stop_event.is_set():
-                            on_text(text)
-                            ring_buffer.clear()
-                else:
-                    log_fn(f"Google STT error {resp.status_code}: {resp.text[:200]}")
-            except requests.RequestException as e:
-                log_fn(f"Google STT error: {e}")
-    finally:
-        stream.stop_stream()
-        stream.close()
-        p.terminate()
-
-
-# ── Google Cloud STT (full cloud VAD) ────────────────────
-
-def stt_google_cloud(dev_idx, api_key, stop_event, on_text, log_fn, model='default'):
-    """Cloud VAD mode: sends fixed 2-second chunks, lets Google handle VAD."""
-    RATE, CHUNK_DURATION = 16000, 2.0
-    CHUNK_SIZE = int(RATE * CHUNK_DURATION)
-
-    p = pyaudio.PyAudio()
-    try:
-        stream = p.open(
-            format=pyaudio.paInt16, channels=1, rate=RATE,
-            input=True, input_device_index=dev_idx,
-            frames_per_buffer=1024,
-        )
-    except Exception as e:
-        log_fn(f"Failed to open audio stream: {e}")
-        p.terminate()
-        return
-
-    log_fn(f"Google STT ready (cloud VAD, model={model})")
-    buffer, bytes_read, last_text = [], 0, ''
-    url = f'https://speech.googleapis.com/v1/speech:recognize?key={api_key}'
-
-    try:
-        while not stop_event.is_set():
-            try:
-                data = stream.read(1024, exception_on_overflow=False)
-            except Exception:
-                continue
-            buffer.append(data)
-            bytes_read += len(data)
-
-            if bytes_read >= CHUNK_SIZE * 2:
-                audio_bytes = b''.join(buffer)
-                buffer, bytes_read = [], 0
-
-                config = {
-                    'encoding': 'LINEAR16', 'sampleRateHertz': RATE,
-                    'languageCode': 'zh-CN',
-                    'enableAutomaticPunctuation': True, 'useEnhanced': True,
-                }
-                if model and model != 'default':
-                    config['model'] = model
-                body = {
-                    'config': config,
-                    'audio': {'content': _b64encode(audio_bytes)},
-                }
-
-                try:
-                    resp = requests.post(url, json=body, timeout=15)
-                    if (resp.status_code == 400
-                            and 'not supported for language' in resp.text
-                            and model != 'default'):
-                        log_fn(f"Model '{model}' unsupported for zh-CN, retrying with default")
-                        config.pop('model', None)
-                        resp = requests.post(url, json={**body, 'config': config}, timeout=15)
-
-                    if resp.status_code == 200:
-                        results = resp.json().get('results')
-                        if results:
-                            text = results[0]['alternatives'][0]['transcript']
-                            if text and text != last_text and not stop_event.is_set():
-                                last_text = text
-                                on_text(text)
-                    else:
-                        log_fn(f"Google STT error {resp.status_code}: {resp.text[:200]}")
-                except requests.RequestException as e:
-                    log_fn(f"Google STT error: {e}")
-    finally:
-        stream.stop_stream()
-        stream.close()
-        p.terminate()
-
-
-# ── Xiaomi MiMo ASR ──────────────────────────────────────
-
-def stt_mimo(dev_idx, api_key, language, stop_event, on_text, log_fn):
-    """Xiaomi MiMo ASR: local VAD + MiMo streaming API."""
-    RATE, CHUNK, VAD_MODE = 16000, 480, 1
-
-    p = pyaudio.PyAudio()
-    try:
-        stream = p.open(
-            format=pyaudio.paInt16, channels=1, rate=RATE,
-            input=True, input_device_index=dev_idx,
-            frames_per_buffer=CHUNK,
-        )
-    except Exception as e:
-        log_fn(f"Failed to open audio stream: {e}")
-        p.terminate()
-        return
-
-    vad = webrtcvad.Vad(VAD_MODE)
-    log_fn(f"MiMo ASR ready (language={language})")
-
-    PRE_BUFFER_FRAMES = int(RATE / CHUNK * 0.5)
-    ring_buffer = collections.deque(maxlen=PRE_BUFFER_FRAMES)
-
-    try:
-        while not stop_event.is_set():
-            frames, triggered, silence = [], False, 0
-            MAX_SILENCE = int(RATE / CHUNK * 0.5)
-
-            while not stop_event.is_set():
-                try:
-                    data = stream.read(CHUNK, exception_on_overflow=False)
-                except Exception:
-                    continue
-                ring_buffer.append(data)
-                if vad.is_speech(data, RATE):
-                    if not triggered:
-                        triggered = True
-                        frames.extend(ring_buffer)
-                    frames.append(data)
-                    silence = 0
-                elif triggered:
-                    frames.append(data)
-                    silence += 1
-                    if silence > MAX_SILENCE:
-                        break
-
-            if not frames or stop_event.is_set():
-                continue
-
-            audio_b64 = _b64encode(pcm_to_wav(b''.join(frames)))
-            body = {
-                "model": "mimo-v2.5-asr",
-                "messages": [{"role": "user", "content": [
-                    {"type": "input_audio", "input_audio": {
-                        "data": f"data:audio/wav;base64,{audio_b64}"}}
-                ]}],
-                "asr_options": {"language": language},
-                "stream": True,
-            }
-
-            try:
-                resp = requests.post(
-                    "https://api.xiaomimimo.com/v1/chat/completions",
-                    json=body, timeout=30, stream=True,
-                    headers={"api-key": api_key, "Content-Type": "application/json"},
-                )
-                if resp.status_code == 200:
-                    full_text = ""
-                    for line in resp.iter_lines(decode_unicode=False):
-                        if stop_event.is_set():
-                            break
-                        if line:
-                            line = line.decode('utf-8')
-                        if line and line.startswith("data: "):
-                            data = line[6:]
-                            if data == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(data)
-                                delta = chunk.get("choices", [{}])[0].get("delta", {})
-                                content = delta.get("content", "")
-                                if content:
-                                    full_text += content
-                                    log_fn(f"⇒ {full_text}")
-                            except (json.JSONDecodeError, IndexError, KeyError):
-                                pass
-                    if full_text and not stop_event.is_set():
-                        on_text(full_text)
-                        ring_buffer.clear()
-                else:
-                    log_fn(f"MiMo ASR error {resp.status_code}: {resp.text[:200]}")
-            except requests.RequestException as e:
-                log_fn(f"MiMo ASR error: {e}")
-    finally:
-        stream.stop_stream()
-        stream.close()
-        p.terminate()
-
-
-# ── Push-to-Talk ─────────────────────────────────────────
-
-# Key name → VK code mapping
-_VK_MAP = {
-    'f1': 0x70, 'f2': 0x71, 'f3': 0x72, 'f4': 0x73, 'f5': 0x74,
-    'f6': 0x75, 'f7': 0x76, 'f8': 0x77, 'f9': 0x78, 'f10': 0x79,
-    'f11': 0x7A, 'f12': 0x7B,
-    'space': 0x20, 'enter': 0x0D, 'return': 0x0D, 'tab': 0x09,
-    'shift': 0xA0, 'ctrl': 0xA2, 'alt': 0xA4, 'win': 0x5B,
-    'lshift': 0xA0, 'rshift': 0xA1, 'lctrl': 0xA2, 'rctrl': 0xA3,
-    'lalt': 0xA4, 'ralt': 0xA5,
-    'esc': 0x1B, 'escape': 0x1B,
-    'backspace': 0x08, 'delete': 0x2E, 'insert': 0x2D,
-    'home': 0x24, 'end': 0x23, 'pageup': 0x21, 'pagedown': 0x22,
-    'up': 0x26, 'down': 0x28, 'left': 0x25, 'right': 0x27,
-    'capslock': 0x14, '`': 0xC0, 'numlock': 0x90, 'scrolllock': 0x91,
-    'printscreen': 0x2C, 'pause': 0x13,
+# Google Cloud STT language mapping
+GOOGLE_LANG_MAP: dict[str, str] = {
+    "auto": "zh-CN",
+    "zh": "zh-CN",
+    "ja": "ja-JP",
+    "en": "en-US",
+    "yue": "yue-Hant-HK",
+    "ko": "ko-KR",
 }
-import string as _string
-for _c in _string.ascii_lowercase:
-    _VK_MAP[_c] = ord(_c.upper())
-for _c in _string.digits:
-    _VK_MAP[_c] = ord(_c)
 
-# Win32 constants
-WM_HOTKEY = 0x0312
-MOD_NOREPEAT = 0x4000
+# Known Whisper silence/noise hallucinations to suppress
+_HALLUCINATION_EXACT = {
+    "谢谢观看",
+    "谢谢观看。",
+    "谢谢收看",
+    "谢谢收看。",
+    "感谢观看",
+    "感谢收看",
+    "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
+    "字幕由索兰娅提供",
+    "字幕由 amara.org 社群提供",
+    "优优独播剧场——YoYo Television Series Exclusive",
+    "thank you for watching.",
+    "thank you for watching",
+    "thanks for watching.",
+    "thanks for watching",
+    "you",
+    "ご視聴ありがとうございました",
+    "ご視聴ありがとうございました。",
+    "チャンネル登録よろしくお願いします",
+    "おやすみなさい",
+    "字幕制作",
+}
 
-# Low-level keyboard hook (for CapsLock handling)
-WH_KEYBOARD_LL = 13
-HC_ACTION = 0
-VK_CAPITAL = 0x14
-WM_KEYDOWN = 0x0100
-WM_KEYUP = 0x0101
-WM_SYSKEYDOWN = 0x0104
-WM_SYSKEYUP = 0x0105
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", ctypes.wintypes.DWORD),
-        ("scanCode", ctypes.wintypes.DWORD),
-        ("flags", ctypes.wintypes.DWORD),
-        ("time", ctypes.wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
-
-HOOKPROC = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.POINTER(KBDLLHOOKSTRUCT))
-
-_user32 = ctypes.windll.user32
-_kernel32 = ctypes.windll.kernel32
-_GetAsyncKeyState = _user32.GetAsyncKeyState
-
-# Set proper argtypes to avoid overflow on 64-bit handles
-_user32.CreateWindowExW.argtypes = [
-    ctypes.wintypes.DWORD, ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR,
-    ctypes.wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ctypes.wintypes.HWND, ctypes.wintypes.HMENU, ctypes.wintypes.HINSTANCE, ctypes.c_void_p,
-]
-_user32.CreateWindowExW.restype = ctypes.wintypes.HWND
-_user32.RegisterClassW.argtypes = [ctypes.c_void_p]
-_user32.RegisterClassW.restype = ctypes.wintypes.ATOM
-_user32.RegisterHotKey.argtypes = [ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
-_user32.RegisterHotKey.restype = ctypes.wintypes.BOOL
-_user32.UnregisterHotKey.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
-_user32.UnregisterHotKey.restype = ctypes.wintypes.BOOL
-_user32.DestroyWindow.argtypes = [ctypes.wintypes.HWND]
-_user32.DestroyWindow.restype = ctypes.wintypes.BOOL
-_user32.PeekMessageW.argtypes = [ctypes.c_void_p, ctypes.wintypes.HWND, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
-_user32.PeekMessageW.restype = ctypes.wintypes.BOOL
-_user32.DefWindowProcW.argtypes = [ctypes.wintypes.HWND, ctypes.c_uint, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM]
-_user32.DefWindowProcW.restype = ctypes.wintypes.LPARAM
-_user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.wintypes.HINSTANCE, ctypes.wintypes.DWORD]
-_user32.SetWindowsHookExW.restype = ctypes.wintypes.HHOOK
-_user32.UnhookWindowsHookEx.argtypes = [ctypes.wintypes.HHOOK]
-_user32.UnhookWindowsHookEx.restype = ctypes.wintypes.BOOL
-_user32.CallNextHookEx.argtypes = [ctypes.wintypes.HHOOK, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.POINTER(KBDLLHOOKSTRUCT)]
-_user32.CallNextHookEx.restype = ctypes.c_long
-
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM)
-
-class WNDCLASS(ctypes.Structure):
-    _fields_ = [
-        ('style', ctypes.c_uint),
-        ('lpfnWndProc', WNDPROC),
-        ('cbClsExtra', ctypes.c_int),
-        ('cbWndExtra', ctypes.c_int),
-        ('hInstance', ctypes.wintypes.HINSTANCE),
-        ('hIcon', ctypes.wintypes.HICON),
-        ('hCursor', ctypes.wintypes.HANDLE),
-        ('hbrBackground', ctypes.wintypes.HBRUSH),
-        ('lpszMenuName', ctypes.wintypes.LPCWSTR),
-        ('lpszClassName', ctypes.wintypes.LPCWSTR),
-    ]
+_HTTP_TLS = threading.local()
 
 
-def resolve_vk(key_name):
-    """Resolve key name string to VK code. Raises ValueError."""
-    key_name = key_name.strip().lower()
-    if key_name in _VK_MAP:
-        return _VK_MAP[key_name]
-    if len(key_name) == 1:
-        return ord(key_name.upper())
-    raise ValueError(f"Unknown key: '{key_name}'")
+def _get_http_session() -> requests.Session:
+    """Return a thread-local requests.Session for safe connection pooling across threads."""
+    sess = getattr(_HTTP_TLS, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _HTTP_TLS.session = sess
+    return sess
 
 
-def stt_ptt(dev_idx, rec_key, play_key, engine, engine_cfg,
-            stop_event, on_text, log_fn, set_status=None):
-    """Push-to-Talk STT: hold rec_key to record, press play_key to replay.
+def _is_hallucination(text: str) -> bool:
+    t = text.strip()
+    if not t:
+        return True
+    tl = t.lower()
+    if tl in _HALLUCINATION_EXACT:
+        return True
+    # Punctuation-only output
+    if all(ch in ".,!?;:~…。，！？、；：～·…-—()（）[]【】\"' " for ch in t):
+        return True
+    return False
 
-    Uses RegisterHotKey (same as Discord) for global hotkey detection.
-    No admin required, works regardless of window focus.
-    """
-    rec_key = rec_key.strip().lower()
-    play_key = play_key.strip().lower()
 
-    try:
-        rec_vk = resolve_vk(rec_key)
-        play_vk = resolve_vk(play_key)
-    except ValueError as e:
-        log_fn(f"ERROR: {e}. Use names like 'f8', 'f9', 'space', 'a', etc.")
-        return
+class WhisperModelCache:
+    """Thread-safe cache for faster-whisper models (avoids 2-5s reloads on restart)."""
 
-    REC_RATE = 16000
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._key: tuple[str, str, str] | None = None
+        self._model = None
 
-    p = pyaudio.PyAudio()
-    try:
-        stream = p.open(
-            format=pyaudio.paInt16, channels=1, rate=REC_RATE,
-            input=True, input_device_index=dev_idx,
-            frames_per_buffer=512,
-        )
-    except Exception as e:
-        log_fn(f"Failed to open audio stream: {e}")
-        p.terminate()
-        return
-
-    # Whisper model loading
-    whisper_model = None
-    model_ready = (engine != 'whisper')
-    if engine == 'whisper':
-        from faster_whisper import WhisperModel
-        model_name = engine_cfg.get('whisper_model', 'small')
-        log_fn(f"Loading Whisper model ({model_name})...")
-        try:
-            whisper_model = WhisperModel(model_name, device='cuda', compute_type='float16')
-        except Exception:
-            whisper_model = WhisperModel(model_name, device='cpu', compute_type='int8')
-        model_ready = True
-        log_fn("Whisper model ready")
-
-    log_fn(f"PTT ready — hold [{rec_key}] to record, press [{play_key}] to replay")
-    if set_status:
-        set_status('🟢 PTT listening...')
-
-    def transcribe_audio(audio_bytes):
-        if engine == 'whisper':
-            audio = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-            segments, _ = whisper_model.transcribe(audio, language='zh')
-            return ' '.join(s.text for s in segments).strip()
-        elif engine in ('google_vad', 'google_cloud'):
-            cfg = {
-                'encoding': 'LINEAR16', 'sampleRateHertz': REC_RATE,
-                'languageCode': 'zh-CN', 'useEnhanced': True,
-            }
-            m = engine_cfg.get('google_model', 'default')
-            if m and m != 'default':
-                cfg['model'] = m
-            body = {'config': cfg, 'audio': {'content': _b64encode(audio_bytes)}}
+    @staticmethod
+    def resolve_device_and_compute(device: str, compute_type: str) -> tuple[str, str]:
+        dev = device
+        if dev == "auto":
             try:
-                resp = requests.post(
-                    f"https://speech.googleapis.com/v1/speech:recognize?key={engine_cfg['gkey']}",
-                    json=body, timeout=15,
-                )
-                if resp.status_code == 200:
-                    r = resp.json().get('results')
-                    if r:
-                        return r[0]['alternatives'][0]['transcript']
-            except requests.RequestException:
-                pass
-        elif engine == 'mimo':
-            wav = pcm_to_wav(audio_bytes)
-            body = {
-                "model": "mimo-v2.5-asr",
-                "messages": [{"role": "user", "content": [
-                    {"type": "input_audio", "input_audio": {
-                        "data": f"data:audio/wav;base64,{_b64encode(wav)}"}}
-                ]}],
-                "asr_options": {"language": engine_cfg.get('mimo_lang', 'zh')},
-                "stream": True,
-            }
+                import ctranslate2
+                dev = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+            except Exception:
+                dev = "cpu"
+        ct = compute_type
+        if ct == "auto":
+            ct = "float16" if dev == "cuda" else "int8"
+        if dev == "cpu" and ct in ("float16", "int8_float16", "bfloat16", "int8_bfloat16"):
+            ct = "int8"
+        return dev, ct
+
+    def get(
+        self,
+        model_name: str,
+        device: str = "auto",
+        compute_type: str = "auto",
+        log_fn: Callable[[str], None] | None = None,
+    ):
+        dev, ct = self.resolve_device_and_compute(device, compute_type)
+        key = (model_name, dev, ct)
+        with self._lock:
+            if self._model is not None and self._key == key:
+                return self._model
+
+            # Release previous model before loading a new one to free VRAM cleanly
+            if self._model is not None:
+                self._model = None
+                self._key = None
+                gc.collect()
+
+            from faster_whisper import WhisperModel
+
+            if log_fn:
+                log_fn(f"Loading Whisper '{model_name}' on {dev} ({ct})...")
+            t0 = time.perf_counter()
             try:
-                resp = requests.post(
-                    "https://api.xiaomimimo.com/v1/chat/completions",
-                    json=body, timeout=30, stream=True,
-                    headers={"api-key": engine_cfg['mimo_key'], "Content-Type": "application/json"},
-                )
-                if resp.status_code == 200:
-                    t = ""
-                    for line in resp.iter_lines(decode_unicode=False):
-                        if line:
-                            line = line.decode('utf-8')
-                        if line and line.startswith("data: "):
-                            d = line[6:]
-                            if d == "[DONE]":
-                                break
-                            try:
-                                c = json.loads(d).get("choices", [{}])[0].get("delta", {}).get("content", "")
-                                if c:
-                                    t += c
-                            except (json.JSONDecodeError, IndexError, KeyError):
-                                pass
-                    return t.strip()
-            except requests.RequestException:
-                pass
+                model = WhisperModel(model_name, device=dev, compute_type=ct)
+            except Exception as exc:
+                if dev != "cpu":
+                    if log_fn:
+                        log_fn(f"CUDA Whisper load failed ({exc}), falling back to CPU int8...")
+                    dev, ct = "cpu", "int8"
+                    key = (model_name, dev, ct)
+                    model = WhisperModel(model_name, device=dev, compute_type=ct)
+                else:
+                    raise
+
+            self._model = model
+            self._key = key
+            if log_fn:
+                log_fn(f"Whisper ready ({model_name}, {dev}/{ct}) in {time.perf_counter() - t0:.2f}s")
+            return model
+
+    def release(self) -> None:
+        with self._lock:
+            self._model = None
+            self._key = None
+            gc.collect()
+
+
+WHISPER_CACHE = WhisperModelCache()
+
+
+def validate_stt_config(cfg: AppConfig) -> tuple[bool, str]:
+    """Validate STT + PTT configuration before starting the pipeline."""
+    if cfg.stt_engine == "mimo" and not cfg.mimo_api_key.strip():
+        return False, "MiMo API key is required for Xiaomi MiMo ASR"
+
+    if cfg.stt_engine in ("google_vad", "google_cloud"):
+        key = cfg.google_api_key.strip()
+        if not key or "YOUR_" in key:
+            return False, "Google Cloud API key is required for Google STT"
+
+    if cfg.mode == "ptt":
+        for label, key_name in (("Record", cfg.ptt_rec_key), ("Replay", cfg.ptt_play_key)):
+            try:
+                resolve_vk(key_name)
+            except ValueError:
+                return False, f"Invalid PTT {label} key: '{key_name}'"
+        if resolve_vk(cfg.ptt_rec_key) == resolve_vk(cfg.ptt_play_key):
+            return False, "PTT Record key and Replay key cannot be the same"
+
+    return True, ""
+
+
+def _transcribe_whisper(
+    audio_f32: np.ndarray,
+    cfg: AppConfig,
+    log_fn: Callable[[str], None],
+) -> str:
+    model = WHISPER_CACHE.get(
+        cfg.whisper_model,
+        device=cfg.whisper_device,
+        compute_type=cfg.whisper_compute_type,
+        log_fn=log_fn,
+    )
+    lang = None if cfg.stt_language in ("", "auto") else cfg.stt_language
+    segments, _ = model.transcribe(
+        audio_f32,
+        language=lang,
+        beam_size=cfg.whisper_beam_size,
+        condition_on_previous_text=False,
+        vad_filter=False,  # Already gated/segmented by Silero VAD v6
+        no_speech_threshold=0.65,
+        log_prob_threshold=-1.0,
+    )
+    text = "".join(s.text for s in segments).strip()
+    return "" if _is_hallucination(text) else text
+
+
+def _transcribe_google(
+    audio_f32: np.ndarray,
+    cfg: AppConfig,
+    log_fn: Callable[[str], None],
+) -> str:
+    pcm = float32_to_pcm16(audio_f32)
+    b64 = base64.b64encode(pcm).decode("ascii")
+    lang_code = GOOGLE_LANG_MAP.get(cfg.stt_language, "zh-CN")
+
+    rec_cfg: dict = {
+        "encoding": "LINEAR16",
+        "sampleRateHertz": TARGET_CAPTURE_SR,
+        "languageCode": lang_code,
+        "enableAutomaticPunctuation": True,
+        "useEnhanced": True,
+    }
+    if cfg.google_model and cfg.google_model != "default":
+        rec_cfg["model"] = cfg.google_model
+
+    url = f"https://speech.googleapis.com/v1/speech:recognize?key={cfg.google_api_key.strip()}"
+    body = {"config": rec_cfg, "audio": {"content": b64}}
+
+    http = _get_http_session()
+    try:
+        resp = http.post(url, json=body, timeout=15)
+        if (
+            resp.status_code == 400
+            and "not supported for language" in resp.text
+            and "model" in rec_cfg
+        ):
+            log_fn(f"Google model '{rec_cfg['model']}' unsupported for {lang_code}, retrying default")
+            rec_cfg.pop("model", None)
+            resp = http.post(url, json={"config": rec_cfg, "audio": body["audio"]}, timeout=15)
+
+        if resp.status_code != 200:
+            log_fn(f"Google STT HTTP {resp.status_code}: {resp.text[:200]}")
+            return ""
+        results = resp.json().get("results") or []
+        if not results:
+            return ""
+        return " ".join(
+            r["alternatives"][0]["transcript"]
+            for r in results
+            if r.get("alternatives")
+        ).strip()
+    except requests.RequestException as e:
+        log_fn(f"Google STT network error: {e}")
         return ""
 
-    # ── RegisterHotKey + message loop (Discord-style) ──────────
 
-    # CapsLock uses a low-level hook to avoid toggle desync
-    is_capslock = (rec_vk == VK_CAPITAL)
-    capslock_pressed = False  # flag set by hook
-    _hook_handle = None
-    _hook_proc_ref = None  # prevent GC of callback
+def _transcribe_mimo(
+    audio_f32: np.ndarray,
+    cfg: AppConfig,
+    stop_event: threading.Event,
+    log_fn: Callable[[str], None],
+) -> str:
+    wav_bytes = pcm_to_wav(float32_to_pcm16(audio_f32), sample_rate=TARGET_CAPTURE_SR)
+    b64 = base64.b64encode(wav_bytes).decode("ascii")
+    raw_lang = (cfg.stt_language or "auto").strip().lower()
+    mimo_lang = raw_lang if raw_lang in ("zh", "en", "auto", "ja") else "auto"
 
-    if is_capslock:
-        def _capslock_hook(nCode, wParam, lParam):
-            global capslock_pressed
-            if nCode == HC_ACTION:
-                vk = lParam.contents.vkCode
-                if vk == VK_CAPITAL:
-                    if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                        capslock_pressed = True
-                    elif wParam in (WM_KEYUP, WM_SYSKEYUP):
-                        capslock_pressed = False
-                    return 1  # suppress the toggle
-            return _user32.CallNextHookEx(_hook_handle, nCode, wParam, lParam)
+    body = {
+        "model": "mimo-v2.5-asr",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": f"data:audio/wav;base64,{b64}"},
+                    }
+                ],
+            }
+        ],
+        "asr_options": {"language": mimo_lang},
+        "stream": True,
+    }
+    headers = {
+        "api-key": cfg.mimo_api_key.strip(),
+        "Content-Type": "application/json",
+    }
 
-        _hook_proc_ref = HOOKPROC(_capslock_hook)
-        _hook_handle = _user32.SetWindowsHookExW(
-            WH_KEYBOARD_LL, _hook_proc_ref,
-            _kernel32.GetModuleHandleW(None), 0,
+    http = _get_http_session()
+    langs_to_try = [mimo_lang, "auto"] if mimo_lang != "auto" else ["auto"]
+    try:
+        for attempt_idx, lang in enumerate(langs_to_try):
+            if stop_event.is_set():
+                return ""
+            req_body = {**body, "asr_options": {"language": lang}}
+            with http.post(
+                "https://api.xiaomimimo.com/v1/chat/completions",
+                json=req_body,
+                headers=headers,
+                timeout=30,
+                stream=True,
+            ) as resp:
+                if resp.status_code == 400 and attempt_idx == 0 and len(langs_to_try) > 1:
+                    log_fn(
+                        f"MiMo ASR HTTP 400 for language '{lang}', retrying with 'auto': "
+                        f"{resp.text[:160]}"
+                    )
+                    continue
+                if resp.status_code != 200:
+                    log_fn(f"MiMo ASR HTTP {resp.status_code}: {resp.text[:200]}")
+                    return ""
+                parts: list[str] = []
+                for raw_line in resp.iter_lines(decode_unicode=False):
+                    if stop_event.is_set():
+                        break
+                    if not raw_line:
+                        continue
+                    line = raw_line.decode("utf-8", errors="replace")
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                        if not isinstance(chunk, dict):
+                            continue
+                        choices = chunk.get("choices")
+                        if not isinstance(choices, list) or not choices:
+                            continue
+                        first = choices[0]
+                        if not isinstance(first, dict):
+                            continue
+                        delta = first.get("delta")
+                        if not isinstance(delta, dict):
+                            continue
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            parts.append(content)
+                    except (json.JSONDecodeError, IndexError, KeyError, TypeError, AttributeError):
+                        pass
+                return "".join(parts).strip()
+        return ""
+    except requests.RequestException as e:
+        log_fn(f"MiMo ASR network error: {e}")
+        return ""
+
+
+class STTPipeline:
+    """Unified, non-blocking STT capture + VAD/PTT + async transcription pipeline."""
+
+    def __init__(
+        self,
+        on_text: Callable[[str, float], None],
+        on_status: Callable[[str, str], None],
+        on_level: Callable[[float, float], None],
+        on_log: Callable[[str], None],
+        on_replay: Callable[[], None],
+    ):
+        self._on_text = on_text
+        self._on_status = on_status
+        self._on_level = on_level
+        self._on_log = on_log
+        self._on_replay = on_replay
+
+        self._stop_event = threading.Event()
+        self._capture_thread: threading.Thread | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._segment_queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=4)
+        self._vad: SileroStreamingVAD | None = None
+        self._segmenter: VADSegmenter | None = None
+        self._cfg: AppConfig | None = None
+        self._cfg_lock = threading.Lock()
+        self._running = False
+        self._is_actively_recording = False
+        self._lock = threading.Lock()
+        self._last_rms = 0.0
+        self._last_prob = 0.0
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def _get_cfg(self) -> AppConfig:
+        with self._cfg_lock:
+            assert self._cfg is not None
+            return self._cfg
+
+    def _ensure_vad(self) -> SileroStreamingVAD | None:
+        if self._vad is None:
+            try:
+                self._vad = SileroStreamingVAD()
+            except Exception as e:
+                self._on_log(f"Silero VAD unavailable ({e}); using energy fallback")
+                self._vad = None
+        return self._vad
+
+    def update_config(self, cfg: AppConfig) -> None:
+        """Hot-update live STT/PTT/VAD parameters while the pipeline is running."""
+        snap = AppConfig.from_dict(cfg.to_dict())
+        with self._cfg_lock:
+            if self._cfg is None:
+                return
+            self._cfg = snap
+        self.update_vad_config(snap)
+
+    def update_vad_config(self, cfg: AppConfig) -> None:
+        """Hot-update VAD sensitivity/timing sliders while running."""
+        seg = self._segmenter
+        if seg is not None:
+            seg.update_config(
+                VADConfig(
+                    threshold=cfg.vad_threshold,
+                    silence_ms=cfg.vad_silence_ms,
+                    min_speech_ms=cfg.vad_min_speech_ms,
+                    max_speech_s=cfg.vad_max_speech_s,
+                    preroll_ms=cfg.vad_preroll_ms,
+                )
+            )
+
+    def _wake_worker(self) -> None:
+        """Ensure transcription worker wakes up immediately on stop/error."""
+        try:
+            self._segment_queue.put_nowait(None)
+        except queue.Full:
+            try:
+                self._segment_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._segment_queue.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _abort_with_error(self, message: str) -> None:
+        """Atomically stop both threads and mark pipeline not running BEFORE emitting error status."""
+        with self._lock:
+            self._stop_event.set()
+            self._running = False
+            self._is_actively_recording = False
+        self._wake_worker()
+        self._on_status("error", message)
+
+    def start(self, cfg: AppConfig) -> tuple[bool, str]:
+        with self._lock:
+            if self._running:
+                return False, "STT pipeline is already running"
+
+            ok, err = validate_stt_config(cfg)
+            if not ok:
+                return False, err
+
+            with self._cfg_lock:
+                self._cfg = AppConfig.from_dict(cfg.to_dict())
+            self._stop_event.clear()
+            self._is_actively_recording = False
+            while not self._segment_queue.empty():
+                try:
+                    self._segment_queue.get_nowait()
+                except queue.Empty:
+                    break
+
+            self._running = True
+            self._worker_thread = threading.Thread(
+                target=self._transcription_worker, name="STT-Worker", daemon=True
+            )
+            self._capture_thread = threading.Thread(
+                target=self._capture_loop, name="STT-Capture", daemon=True
+            )
+            self._worker_thread.start()
+            self._capture_thread.start()
+            return True, "STT pipeline started"
+
+    def stop(self) -> None:
+        with self._lock:
+            cap = self._capture_thread
+            wrk = self._worker_thread
+            was_running = self._running or (cap is not None and cap.is_alive()) or (wrk is not None and wrk.is_alive())
+            self._stop_event.set()
+            self._is_actively_recording = False
+            self._wake_worker()
+
+        if cap is not None and cap.is_alive():
+            cap.join(timeout=2.0)
+        if wrk is not None and wrk.is_alive():
+            wrk.join(timeout=2.0)
+
+        with self._lock:
+            self._running = False
+            self._capture_thread = None
+            self._worker_thread = None
+        if was_running:
+            self._on_level(0.0, 0.0)
+            self._on_status("idle", "Stopped")
+
+    def _enqueue_segment(self, audio_f32: np.ndarray) -> None:
+        if self._stop_event.is_set() or audio_f32.size == 0:
+            return
+        if self._segment_queue.full():
+            try:
+                self._segment_queue.get_nowait()
+                self._on_log("STT queue full — dropped oldest pending utterance")
+            except queue.Empty:
+                pass
+        try:
+            self._segment_queue.put_nowait(audio_f32)
+        except queue.Full:
+            pass
+
+    @staticmethod
+    def _idle_label(cfg: AppConfig) -> str:
+        return (
+            f"PTT Ready [{cfg.ptt_rec_key}]"
+            if cfg.mode == "ptt"
+            else f"Listening (Silero VAD · {cfg.stt_engine})"
         )
-        if _hook_handle:
-            log_fn(f"CapsLock hook installed (hold [{rec_key}] to record)")
-        else:
-            log_fn(f"WARNING: CapsLock hook failed, falling back to RegisterHotKey")
-            is_capslock = False
 
-    # Always create a message window (needed for play_key hotkey)
-    _def_proc = WNDPROC(lambda h, m, w, l: _user32.DefWindowProcW(h, m, w, l))
-    wc = WNDCLASS()
-    wc.lpfnWndProc = _def_proc
-    wc.lpszClassName = 'STTTS_PTT_Hotkey'
-    wc.hInstance = _kernel32.GetModuleHandleW(None)
-    atom = _user32.RegisterClassW(ctypes.byref(wc))
-    reg_err = _kernel32.GetLastError()
-    log_fn(f"[debug] RegisterClassW atom={atom} err={reg_err}")
-    hwnd = _user32.CreateWindowExW(
-        0, 'STTTS_PTT_Hotkey', 'STTTS Hotkey', 0, 0, 0, 0, 0,
-        0, 0, wc.hInstance, 0,
-    )
-    wnd_err = _kernel32.GetLastError()
-    log_fn(f"[debug] CreateWindowExW hwnd={hwnd} err={wnd_err}")
-    if not hwnd:
-        log_fn(f"ERROR: Failed to create hotkey window (class_err={reg_err}, wnd_err={wnd_err})")
-        if _hook_handle:
-            _user32.UnhookWindowsHookEx(_hook_handle)
-        stream.stop_stream(); stream.close(); p.terminate()
-        return
+    def _transcription_worker(self) -> None:
+        cfg = self._get_cfg()
 
-    # Register play_key hotkey (always, for both modes)
-    MODIFIERS = [0, 0x0001, 0x0002, 0x0004, 0x0003, 0x0005, 0x0006, 0x0007]
-    rec_ids = []
-    play_ids = []
-    next_id = 10
+        # Pre-load Whisper in worker so first utterance has zero model-load delay
+        if cfg.stt_engine == "whisper":
+            self._on_status("loading", f"Loading Whisper ({cfg.whisper_model})...")
+            try:
+                WHISPER_CACHE.get(
+                    cfg.whisper_model,
+                    device=cfg.whisper_device,
+                    compute_type=cfg.whisper_compute_type,
+                    log_fn=self._on_log,
+                )
+            except Exception as e:
+                self._on_log(f"Whisper model failed to load: {e}")
+                self._abort_with_error(f"Whisper load failed: {e}")
+                return
 
-    for mod in MODIFIERS:
-        pid = next_id; next_id += 1
-        if _user32.RegisterHotKey(hwnd, pid, mod | MOD_NOREPEAT, play_vk):
-            play_ids.append(pid)
+        if not self._stop_event.is_set() and not self._is_actively_recording:
+            self._on_status("listening", self._idle_label(self._get_cfg()))
 
-    # Register rec_key hotkey only for non-CapsLock mode
-    if not is_capslock:
-        for mod in MODIFIERS:
-            rid = next_id; next_id += 1
-            if _user32.RegisterHotKey(hwnd, rid, mod | MOD_NOREPEAT, rec_vk):
-                rec_ids.append(rid)
+        while not self._stop_event.is_set():
+            try:
+                segment = self._segment_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if segment is None or self._stop_event.is_set():
+                break
 
-        if not rec_ids:
-            log_fn(f"ERROR: Failed to register any hotkey for [{rec_key}]")
-            _user32.DestroyWindow(hwnd)
-            stream.stop_stream(); stream.close(); p.terminate()
+            cur_cfg = self._get_cfg()
+            t0 = time.perf_counter()
+            if not self._is_actively_recording:
+                self._on_status("transcribing", "Transcribing...")
+            try:
+                if cur_cfg.stt_engine == "whisper":
+                    text = _transcribe_whisper(segment, cur_cfg, self._on_log)
+                elif cur_cfg.stt_engine in ("google_vad", "google_cloud"):
+                    text = _transcribe_google(segment, cur_cfg, self._on_log)
+                elif cur_cfg.stt_engine == "mimo":
+                    text = _transcribe_mimo(segment, cur_cfg, self._stop_event, self._on_log)
+                else:
+                    text = ""
+            except Exception as e:
+                self._on_log(f"STT error: {e}")
+                text = ""
+
+            stt_ms = (time.perf_counter() - t0) * 1000.0
+            if text and not self._stop_event.is_set():
+                self._on_text(text, stt_ms)
+            elif not self._stop_event.is_set():
+                self._on_log(f"STT returned empty ({stt_ms:.0f}ms)")
+
+            if not self._stop_event.is_set() and not self._is_actively_recording:
+                self._on_status("listening", self._idle_label(self._get_cfg()))
+
+    def _capture_loop(self) -> None:
+        cfg = self._get_cfg()
+
+        dev_idx = resolve_device_index(
+            cfg.input_device, kind="input", show_all_hostapis=cfg.show_all_hostapis
+        )
+        vad = self._ensure_vad()
+        if self._stop_event.is_set():
+            self._running = False
             return
 
-        log_fn(f"Hotkeys registered: [{rec_key}] record ({len(rec_ids)} combos), [{play_key}] replay ({len(play_ids)} combos)")
-    else:
-        log_fn(f"CapsLock hook active, [{play_key}] replay hotkey registered ({len(play_ids)} combos)")
+        def _level_cb(rms: float) -> None:
+            self._last_rms = rms
+            self._on_level(rms, self._last_prob)
 
-    # Message loop
-    msg = ctypes.wintypes.MSG()
-    last_text = ""
-    recording = False
-    audio_frames = []
+        capture = AudioCapture(device_idx=dev_idx, on_level=_level_cb)
+        try:
+            capture.start()
+        except Exception as e:
+            self._on_log(f"Failed to open microphone (device={cfg.input_device!r}): {e}")
+            self._abort_with_error(f"Mic error: {e}")
+            return
 
-    def _is_key_held(vk):
-        return (_GetAsyncKeyState(vk) & 0x8000) != 0
-
-    def _start_recording():
-        nonlocal recording, audio_frames
-        recording = True
-        audio_frames = []
-        log_fn("🔴 Recording...")
-        if set_status:
-            set_status('🔴 Recording...')
-
-    def _stop_recording():
-        nonlocal recording, last_text
-        recording = False
-        log_fn("⏹ Stopped, transcribing...")
-        if set_status:
-            set_status('⏳ Transcribing...')
-        if audio_frames and model_ready:
-            text = transcribe_audio(b''.join(audio_frames))
-            if text and not stop_event.is_set():
-                last_text = text
-                on_text(text)
-        if set_status:
-            set_status('🟢 PTT listening...')
-
-    def _replay():
-        if last_text and not stop_event.is_set():
-            log_fn(f"▶ Replaying: {last_text}")
-            on_text(last_text, replay=True)
-
-    try:
-        while not stop_event.is_set():
-            if is_capslock:
-                # CapsLock mode: poll the hook flag
-                if capslock_pressed and not recording:
-                    _start_recording()
-                    while capslock_pressed and not stop_event.is_set():
-                        try:
-                            data = stream.read(512, exception_on_overflow=False)
-                            audio_frames.append(data)
-                        except Exception:
-                            pass
-                    _stop_recording()
-                # Process play key via RegisterHotKey (still works for non-toggle keys)
-                has_msg = _user32.PeekMessageW(ctypes.byref(msg), hwnd, 0, 0, 1)
-                if has_msg and msg.message == WM_HOTKEY and msg.wParam in play_ids:
-                    _replay()
-                    _user32.TranslateMessage(ctypes.byref(msg))
-                    _user32.DispatchMessageW(ctypes.byref(msg))
-                import time
-                time.sleep(0.02)
+        try:
+            if cfg.mode == "ptt":
+                self._run_ptt_capture(capture, vad)
+            elif cfg.stt_engine == "google_cloud":
+                self._run_fixed_chunk_capture(capture)
             else:
-                # RegisterHotKey mode
-                has_msg = _user32.PeekMessageW(ctypes.byref(msg), hwnd, 0, 0, 1)
-                if has_msg:
-                    if msg.message == WM_HOTKEY:
-                        if msg.wParam in rec_ids:
-                            _start_recording()
-                            while _is_key_held(rec_vk) and not stop_event.is_set():
-                                try:
-                                    data = stream.read(512, exception_on_overflow=False)
-                                    audio_frames.append(data)
-                                except Exception:
-                                    pass
-                            _stop_recording()
-                        elif msg.wParam in play_ids:
-                            _replay()
-                    _user32.TranslateMessage(ctypes.byref(msg))
-                    _user32.DispatchMessageW(ctypes.byref(msg))
+                self._run_vad_capture(capture, vad)
+        except Exception as e:
+            self._on_log(f"Audio capture crashed: {e}")
+            self._abort_with_error(f"Capture error: {e}")
+        finally:
+            capture.stop()
+            self._segmenter = None
+            self._is_actively_recording = False
+            self._last_prob = 0.0
+            self._on_level(0.0, 0.0)
+            self._stop_event.set()
+            self._wake_worker()
+            with self._lock:
+                self._running = False
+
+    @staticmethod
+    def _peak_frame_rms(clip: np.ndarray) -> float:
+        """Compute max frame RMS across 512-sample windows so brief words aren't diluted by silence."""
+        if clip.size < CAPTURE_FRAME_SAMPLES:
+            return float(np.sqrt(np.mean(clip * clip))) if clip.size else 0.0
+        n_frames = clip.size // CAPTURE_FRAME_SAMPLES
+        framed = clip[: n_frames * CAPTURE_FRAME_SAMPLES].reshape(n_frames, CAPTURE_FRAME_SAMPLES)
+        rms_per_frame = np.sqrt(np.mean(framed * framed, axis=1))
+        return float(np.max(rms_per_frame))
+
+    def _run_ptt_capture(
+        self,
+        capture: AudioCapture,
+        vad: SileroStreamingVAD | None,
+    ) -> None:
+        cfg = self._get_cfg()
+        rec_vk = resolve_vk(cfg.ptt_rec_key)
+        play_vk = resolve_vk(cfg.ptt_play_key)
+        last_rec_name = cfg.ptt_rec_key
+        last_play_name = cfg.ptt_play_key
+
+        preroll_frames = max(1, int(round(cfg.ptt_preroll_ms / FRAME_MS)))
+        preroll: collections.deque[np.ndarray] = collections.deque(maxlen=preroll_frames)
+        recorded: list[np.ndarray] = []
+        held_frames = 0
+        recording = False
+        play_was_down = is_vk_held(play_vk)
+        rec_wait_release = is_vk_held(rec_vk)
+        was_binding = False
+        last_binding_seq = get_binding_seq()
+        max_ptt_frames = int(round(45.0 * TARGET_CAPTURE_SR / CAPTURE_FRAME_SAMPLES))
+
+        self._on_log(
+            f"PTT listening — hold [{cfg.ptt_rec_key}] to talk, press [{cfg.ptt_play_key}] to replay"
+        )
+
+        def _submit_clip(cur_cfg: AppConfig, frames_list: list[np.ndarray], n_held: int) -> None:
+            if not frames_list:
+                self._on_status("listening", self._idle_label(cur_cfg))
+                return
+            clip = np.concatenate(frames_list, axis=0)
+            held_ms = n_held * FRAME_MS
+            dur_ms = (clip.size / TARGET_CAPTURE_SR) * 1000.0
+            peak_rms = self._peak_frame_rms(clip)
+
+            if held_ms < 90.0 or peak_rms < 0.0025:
+                self._on_log(f"Ignored too short/silent PTT clip (held={held_ms:.0f}ms, peak={peak_rms:.4f})")
+                self._on_status("listening", self._idle_label(cur_cfg))
+            elif (
+                vad is not None
+                and peak_rms < 0.04
+                and not vad.has_speech(clip, threshold=0.18, min_frames=1)
+            ):
+                self._on_log(f"Ignored non-speech PTT clip ({dur_ms:.0f}ms)")
+                self._on_status("listening", self._idle_label(cur_cfg))
+            else:
+                self._on_log(f"Captured {dur_ms / 1000.0:.2f}s audio -> transcribing")
+                self._enqueue_segment(clip)
+
+        while not self._stop_event.is_set():
+            frame = capture.read_frame(timeout=0.015)
+
+            cur_binding_seq = get_binding_seq()
+            if is_binding_active():
+                if recording:
+                    recording = False
+                    self._is_actively_recording = False
+                    self._last_prob = 0.0
+                    recorded.clear()
+                    held_frames = 0
+                    self._on_log("Recording cancelled (key rebinding)")
+                    self._on_status("listening", self._idle_label(self._get_cfg()))
+                was_binding = True
+                last_binding_seq = cur_binding_seq
+                if frame is not None:
+                    preroll.append(frame)
+                continue
+
+            binding_finished = was_binding or (cur_binding_seq != last_binding_seq)
+            last_binding_seq = cur_binding_seq
+            if binding_finished and recording:
+                recording = False
+                self._is_actively_recording = False
+                self._last_prob = 0.0
+                recorded.clear()
+                held_frames = 0
+                self._on_log("Recording cancelled (key rebinding)")
+                self._on_status("listening", self._idle_label(self._get_cfg()))
+
+            cur_cfg = self._get_cfg()
+            rec_key_changed = False
+            play_key_changed = False
+            # Hot-reload PTT keys or preroll buffer if user changed them live
+            if cur_cfg.ptt_rec_key != last_rec_name:
+                try:
+                    rec_vk = resolve_vk(cur_cfg.ptt_rec_key)
+                    last_rec_name = cur_cfg.ptt_rec_key
+                    rec_key_changed = True
+                except ValueError:
+                    pass
+            if cur_cfg.ptt_play_key != last_play_name:
+                try:
+                    play_vk = resolve_vk(cur_cfg.ptt_play_key)
+                    last_play_name = cur_cfg.ptt_play_key
+                    play_key_changed = True
+                except ValueError:
+                    pass
+            desired_preroll = max(1, int(round(cur_cfg.ptt_preroll_ms / FRAME_MS)))
+            if preroll.maxlen != desired_preroll:
+                preroll = collections.deque(preroll, maxlen=desired_preroll)
+
+            held = is_vk_held(rec_vk)
+            play_down = is_vk_held(play_vk)
+
+            if binding_finished:
+                was_binding = False
+                play_was_down = play_down
+                if held:
+                    rec_wait_release = True
+
+            if rec_key_changed:
+                if recording:
+                    recording = False
+                    self._is_actively_recording = False
+                    self._last_prob = 0.0
+                    recorded.clear()
+                    held_frames = 0
+                if held:
+                    rec_wait_release = True
+                self._on_status("listening", self._idle_label(cur_cfg))
+
+            if play_key_changed:
+                play_was_down = play_down
+
+            if rec_wait_release:
+                if not held:
+                    rec_wait_release = False
                 else:
-                    import time
-                    time.sleep(0.02)
+                    held = False
 
-    finally:
-        if _hook_handle:
-            _user32.UnhookWindowsHookEx(_hook_handle)
-        if not is_capslock:
-            for rid in rec_ids:
-                _user32.UnregisterHotKey(hwnd, rid)
-            for pid in play_ids:
-                _user32.UnregisterHotKey(hwnd, pid)
-            _user32.DestroyWindow(hwnd)
-        stream.stop_stream()
-        stream.close()
-        p.terminate()
+            if play_down and not play_was_down and not recording:
+                self._on_replay()
+            play_was_down = play_down
 
+            if held and not recording:
+                recording = True
+                self._is_actively_recording = True
+                recorded = list(preroll)
+                held_frames = 0
+                self._last_prob = 1.0
+                self._on_status("recording", f"Recording [{last_rec_name}]...")
+                self._on_log("Recording started")
 
-# ── Helpers ──────────────────────────────────────────────
+            if recording:
+                if frame is not None:
+                    recorded.append(frame)
+                    held_frames += 1
+                if not held or len(recorded) >= max_ptt_frames:
+                    if len(recorded) >= max_ptt_frames and held:
+                        self._on_log("Max PTT duration (45s) reached — splitting utterance")
+                    recording = False
+                    self._is_actively_recording = False
+                    self._last_prob = 0.0
+                    clip_frames = list(recorded)
+                    n_held = held_frames
+                    recorded.clear()
+                    held_frames = 0
+                    _submit_clip(cur_cfg, clip_frames, n_held)
+            else:
+                if frame is not None:
+                    preroll.append(frame)
 
-def _b64encode(data):
-    """Base64 encode bytes to string."""
-    return base64.b64encode(data).decode()
+    def _run_vad_capture(
+        self,
+        capture: AudioCapture,
+        vad: SileroStreamingVAD | None,
+    ) -> None:
+        cfg = self._get_cfg()
+        vad_fn: Callable[[np.ndarray], float]
+        if vad is not None:
+            vad.reset()
+            vad_fn = vad
+        else:
+            vad_fn = lambda f: min(1.0, float(np.sqrt(np.mean(f * f))) * 20.0)
+
+        seg = VADSegmenter(
+            vad_fn,
+            VADConfig(
+                threshold=cfg.vad_threshold,
+                silence_ms=cfg.vad_silence_ms,
+                min_speech_ms=cfg.vad_min_speech_ms,
+                max_speech_s=cfg.vad_max_speech_s,
+                preroll_ms=cfg.vad_preroll_ms,
+            ),
+        )
+        self._segmenter = seg
+        was_speaking = False
+        self._on_log(
+            f"Continuous VAD active (Silero v6 ONNX, threshold={cfg.vad_threshold:.2f}, "
+            f"silence={cfg.vad_silence_ms}ms)"
+        )
+
+        while not self._stop_event.is_set():
+            frame = capture.read_frame(timeout=0.05)
+            if frame is None:
+                continue
+            segment, prob = seg.process_frame(frame)
+            self._last_prob = prob
+
+            if seg.is_speaking and not was_speaking:
+                was_speaking = True
+                self._is_actively_recording = True
+                self._on_status("recording", "Speech detected...")
+            elif not seg.is_speaking and was_speaking:
+                was_speaking = False
+                self._is_actively_recording = False
+                if segment is None:
+                    self._on_status("listening", self._idle_label(self._get_cfg()))
+
+            if segment is not None:
+                dur_s = segment.size / TARGET_CAPTURE_SR
+                self._on_log(f"VAD utterance captured ({dur_s:.2f}s)")
+                self._enqueue_segment(segment)
+
+    def _run_fixed_chunk_capture(self, capture: AudioCapture) -> None:
+        """2-second fixed chunking for Google Cloud full-cloud VAD mode."""
+        frames_per_chunk = int(round(2.0 * TARGET_CAPTURE_SR / CAPTURE_FRAME_SAMPLES))
+        buf: list[np.ndarray] = []
+        self._on_log("Google Cloud VAD active (2.0s streaming chunks)")
+        while not self._stop_event.is_set():
+            frame = capture.read_frame(timeout=0.05)
+            if frame is None:
+                continue
+            buf.append(frame)
+            if len(buf) >= frames_per_chunk:
+                clip = np.concatenate(buf, axis=0)
+                buf.clear()
+                if self._peak_frame_rms(clip) >= 0.003:
+                    self._enqueue_segment(clip)

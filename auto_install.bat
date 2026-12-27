@@ -19,8 +19,7 @@ if not exist "%GPT_DIR%" (
     echo [1/5] Cloning GPT-SoVITS...
     git clone https://github.com/RVC-Boss/GPT-SoVITS.git "%GPT_DIR%"
 ) else (
-    echo [1/5] GPT-SoVITS already cloned, updating...
-    git -C "%GPT_DIR%" pull
+    echo [1/5] GPT-SoVITS directory already exists, skipping clone.
 )
 
 REM ── Create conda env ──
@@ -87,25 +86,17 @@ echo   the "▶ GPT-SoVITS" button.
 echo ============================================
 
 echo.
-echo --- Installing torchaudio for Silero VAD (into GPTSoVits conda env) ---
-conda run -n GPTSoVits pip install torchaudio --quiet
-
-echo.
-echo --- Pre-downloading Whisper STT model (tiny) ---
+echo --- Installing STTTS Studio GUI dependencies ---
 set PYTHON=python
 if exist "venv\Scripts\python.exe" set PYTHON=venv\Scripts\python.exe
-%PYTHON% -c "import faster_whisper" 2>nul
-if %errorlevel% neq 0 %PYTHON% -m pip install faster-whisper --quiet
+%PYTHON% -m pip install -r requirements.txt
+
+echo.
+echo --- Pre-downloading Whisper STT model (small) ---
 %PYTHON% -c "
 from faster_whisper import download_model
-import os
-model_dir = os.path.expanduser('~/.cache/faster-whisper/tiny')
-if not os.path.exists(model_dir):
-    print('Downloading faster-whisper tiny model (~150MB)...')
-    download_model('tiny')
-    print('Whisper model ready')
-else:
-    print('Whisper model already cached')
+download_model('small')
+print('Whisper model ready')
 " 2>&1 || echo Whisper model download skipped
 echo.
 pause

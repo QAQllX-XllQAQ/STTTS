@@ -1,3 +1,3 @@
-"""STTTS - Speech-to-Text → Text-to-Speech real-time voice conversion."""
+"""STTTS — Real-time Speech-to-Text → Text-to-Speech desktop studio."""
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
