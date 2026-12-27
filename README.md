@@ -9,7 +9,7 @@ pip install -r requirements.txt
 python gui.py
 ```
 
-或直接双击 `启动GUI.bat`（无需管理员权限 / 无 UAC 弹窗）。
+或直接双击 `启动GUI.bat`（自动以管理员权限静默启动，避免高权限游戏触发 Windows UIPI 拦截全局 PTT 按键）。
 
 ## 核心特性
 
